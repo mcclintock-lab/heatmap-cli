@@ -1,5 +1,6 @@
 import math
 import os
+from collections.abc import Mapping
 import numpy as np
 import rasterio
 from rasterio.features import bounds, rasterize
@@ -20,6 +21,40 @@ from .progress import RunProgress, progress_write
 
 RASTER_BATCH = 250
 WRITE_ROWS = 256
+
+def as_jsonable(obj):
+  """Return a structure simplejson can encode.
+
+  Fiona 1.9+ Feature, Geometry, and Properties instances are mappings, not
+  dicts. simplejson only treats dict as a JSON object, so dumps(feature)
+  raises TypeError: Object of type Feature is not JSON serializable.
+  """
+  if obj is None or isinstance(obj, (str, bool, int, float)):
+    return obj
+  geo = getattr(obj, "__geo_interface__", None)
+  if isinstance(geo, dict):
+    obj = geo
+  if isinstance(obj, Mapping):
+    return {k: as_jsonable(v) for k, v in obj.items()}
+  if isinstance(obj, (list, tuple)):
+    return [as_jsonable(v) for v in obj]
+  return obj
+
+def numericProperty(properties, field, label):
+  """Read a SAP weight from a feature.
+
+  An unset field uses 1, matching calcSap's defaults. A present field must be
+  a real number. Null and other non-numeric values are skipped by the caller.
+
+  Returns (value, error message).
+  """
+  if not field:
+    return 1, None
+  value = properties.get(field)
+  if isinstance(value, bool) or not isinstance(value, (int, float)):
+    shown = 'null' if value is None else repr(value)
+    return None, "{} field '{}' is {}".format(label, field, shown)
+  return value, None
 
 def countRasterCells(geometry, transform, width, height, all_touched=False):
   """Count output raster cells a geometry would cover under the given rasterize mode.
@@ -260,9 +295,9 @@ def genHeatMap(
     elif method == 'sap':
       return calcSap(
           shapeGeom,
-          feature['properties'][importanceField] if importanceField else 1,
+          importance,
           areaFactor,
-          feature['properties'][importanceFactorField] if importanceFactorField else 1,
+          importanceFactor,
           maxArea,
           maxSap,
           area=rasterArea,
@@ -304,13 +339,12 @@ def genHeatMap(
           fixedGeom = shapeGeom.buffer(0)
           if fixedGeom.is_valid and fixedGeom.area > 0:
             log.append("Fixed invalid feature geometry")
-            log.append(simplejson.dumps(feature))
+            log.append(simplejson.dumps(as_jsonable(feature)))
             log.append("With new geometry")
             logGeom = reprojectPolygon(fixedGeom.__geo_interface__, "epsg:3857", "epsg:4326")
-            log.append(simplejson.dumps({
-              **feature,
-              'geometry': logGeom
-            }))
+            fixedFeature = as_jsonable(feature)
+            fixedFeature['geometry'] = as_jsonable(logGeom)
+            log.append(simplejson.dumps(fixedFeature))
             log.append("")     
             shapeGeom = fixedGeom
             geometry = shapeGeom.__geo_interface__
@@ -328,6 +362,21 @@ def genHeatMap(
         error = "Area of geometry is zero" 
       elif len(geometry['coordinates'][0]) == 0:
         error = "Geometry has no coordinates"
+
+      # Null importance is not a number, and calcSap cannot multiply it.
+      # Skip before cell counting so the rest of the file still burns.
+      importance = 1
+      importanceFactor = 1
+      if not error and method == 'sap':
+        importance, importanceError = numericProperty(feature['properties'], importanceField, 'Importance')
+        if importanceError:
+          error = importanceError
+          error_shapes.append(feature)
+        else:
+          importanceFactor, factorError = numericProperty(feature['properties'], importanceFactorField, 'Importance factor')
+          if factorError:
+            error = factorError
+            error_shapes.append(feature)
 
       # Classify small vs large, count overlapped cells, then calculate heat from cell area
       if not error:
@@ -370,7 +419,7 @@ def genHeatMap(
         manifest['included'].append((uniqueId, heatValue))
       elif len(error) > 0:
         log.append("Skipping feature: {}".format(error))
-        log.append(simplejson.dumps(feature))
+        log.append(simplejson.dumps(as_jsonable(feature)))
         log.append("")
         manifest['excluded'].append((uniqueId, heatValue))
 
@@ -450,10 +499,10 @@ def genHeatMap(
 
   if errorfile and len(error_shapes) > 0:
     with open(errorfile, 'w') as errorFile:
-      errorFile.write(simplejson.dumps({
+      errorFile.write(simplejson.dumps(as_jsonable({
         "type": "FeatureCollection",
         "features": error_shapes
-      }))
+      })))
 
   progress.finish_file()
   if owns_progress:
