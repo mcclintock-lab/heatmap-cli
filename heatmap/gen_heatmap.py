@@ -164,6 +164,7 @@ def genHeatMap(
   maxSap=None,
   areaFloor=None,
   logToFile=False,
+  compress='deflate',
   progress=None,
 ):
   """Generates Spatial Access Priority (SAP) raster map given run configuration
@@ -188,6 +189,7 @@ def genHeatMap(
     areaFloor: minimum overlapped cell area in square meters. Calculated areas below this are raised to the floor before areaFactor, decreasing their SAP. Does not affect allTouchedSmall classification, which uses vector shape index only.
     maxSap: limits the SAP value. Gives shapes with high priority an artificially lower one, decreasing their presence in heatmap
     logToFile: (boolean) whether to write the .log.txt and .error.geojson and skip printing the full info to stdout. The .info.json is always written to a logs/ directory alongside the output GeoTIFF. When logToFile is True, the log and error files are written to the same directory, overwriting any existing files with the same name.
+    compress: GeoTIFF compression for the output raster. Defaults to deflate. Set to null or "none" to write an uncompressed raster. Any other GeoTIFF compression name, such as lzw, is passed through to GDAL.
     progress: optional RunProgress tracker. When running multiple files from the CLI, a shared tracker is passed so progress covers every vector file. If omitted, a tracker is created for this run only.
 
   Returns:
@@ -254,6 +256,7 @@ def genHeatMap(
       'maxArea': maxArea,
       'areaFloor': areaFloor,
       'maxSap': maxSap,
+      'compress': compress,
     },
     'included': [],
     'includedSmall': [],
@@ -453,6 +456,9 @@ def genHeatMap(
     result = np.zeros((height, width), dtype='float32')
   progress_write(progress, 'Writing {}'.format(outfile))
   progress.start_write(height)
+  create_options = {}
+  if compress and str(compress).lower() != 'none':
+    create_options['compress'] = compress
   with rasterio.open(
     outfile,
     'w',
@@ -464,7 +470,7 @@ def genHeatMap(
     dtype='float32',
     crs=outCrs,
     transform=outTransform,
-    compress='deflate'
+    **create_options,
   ) as out:
     writeRasterStrips(out, result, progress.update_write)
   progress.end_write()
